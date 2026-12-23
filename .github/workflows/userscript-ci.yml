@@ -1,0 +1,14 @@
+name: Userscript CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check userscripts/instagram-image-saver/instagram-image-saver.user.js
+      - run: node --test tests/*.test.js
