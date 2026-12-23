@@ -1,18 +1,18 @@
 // ==UserScript==
-// @name         NORVAK Image Saver – Instagram
+// @name         NORVAK Instagram Media Manager (DEV)
 // @namespace    https://github.com/norvak-sys
-// @version      2.2.0
+// @version      3.0.0-alpha.1
 // @description  Restore image right-click access and select the highest available Instagram image resolution.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
 // @grant        none
 // @license      MIT
-// @updateURL    https://raw.githubusercontent.com/norvak-sys/norvak-utils/main/userscripts/instagram-image-saver/instagram-image-saver.user.js
-// @downloadURL  https://raw.githubusercontent.com/norvak-sys/norvak-utils/main/userscripts/instagram-image-saver/instagram-image-saver.user.js
+// @updateURL    none
+// @downloadURL  none
 // ==/UserScript==
 (function () {
     'use strict';
-    const VERSION = '2.2.0';
+    const VERSION = '3.0.0-alpha.1';
     const SLOT = Symbol.for('norvak.instagram.image-saver');
     if (window[SLOT]) return;
     const MAX_KEYS = 3000, TTL = 15 * 60 * 1000, MAX_JSON = 8 * 1024 * 1024;
@@ -293,12 +293,71 @@
         clearTimeout(restoreTimer);
         restoreTimer = setTimeout(restore, 500);
     }, true);
+    // Discovery is explicit and bounded; no scrolling or network requests.
+    const mediaRegistry = new Map();
+    const MAX_MEDIA = 3000, MAX_SCAN_NODES = 20000;
+    function registerMedia(code, items) {
+        if (!code || !/^[A-Za-z0-9_-]{5,32}$/.test(code)) return;
+        const old = mediaRegistry.get(code);
+        const variants = new Map();
+        for (const c of [...(old?.variants || []), ...items]) {
+            if (!c || !key(c.url)) continue;
+            const previous = variants.get(c.url);
+            if (!previous || c.width*c.height >= previous.width*previous.height) variants.set(c.url, c);
+        }
+        const sorted = [...variants.values()].sort((a,b) => b.width*b.height-a.width*a.height).slice(0,12);
+        if (!sorted.length) return;
+        mediaRegistry.delete(code);
+        mediaRegistry.set(code,{code, type:'reel-cover', lastSeen:Date.now(), variants:sorted});
+        while (mediaRegistry.size > MAX_MEDIA) mediaRegistry.delete(mediaRegistry.keys().next().value);
+    }
+    function scanMedia() {
+        if (!enabled) return {scanned:0, registered:mediaRegistry.size, truncated:false};
+        scanEmbedded();
+        let scannedCount=0, nodes=0, truncated=false;
+        for (const link of document.querySelectorAll('a[href*="/reel/"]')) {
+            if (nodes >= MAX_SCAN_NODES) {truncated=true; break;}
+            nodes++;
+            const code=reelCode(link);
+            if (!code) continue;
+            scannedCount++;
+            const items=[...reelCandidates(link)];
+            for (const el of link.querySelectorAll('img, div')) {
+                if (nodes >= MAX_SCAN_NODES) {truncated=true; break;}
+                nodes++;
+                if (el.tagName==='IMG') {
+                    items.push(candidate(el.currentSrc || el.src,el.naturalWidth,el.naturalHeight));
+                } else {
+                    const style=getComputedStyle(el);
+                    if (style.backgroundSize!=='cover') continue;
+                    const match=/^url\((?:"([^"]+)"|'([^']+)'|([^()]+))\)$/.exec(style.backgroundImage);
+                    const raw=match && (match[1] || match[2] || match[3]);
+                    if (!raw || !key(raw)) continue;
+                    const rect=el.getBoundingClientRect();
+                    if (rect.width<=0 || rect.height<=0) continue;
+                    items.push(candidate(raw,0,0));
+                }
+            }
+            registerMedia(code,items);
+            if (truncated) break;
+        }
+        return {scanned:scannedCount,registered:mediaRegistry.size,truncated};
+    }
+    function listMedia() {
+        return [...mediaRegistry.values()].map(entry=>({
+            ...entry, variants:entry.variants.map(c=>({...c})),
+            best:entry.variants[0] ? {...entry.variants[0]} : null
+        })).sort((a,b)=>b.best.width*b.best.height-a.best.width*a.best.height || a.code.localeCompare(b.code));
+    }
     const controls = Object.freeze({
         debug(value = true) { debug = Boolean(value); return debug; },
         enable(value = true) { enabled = Boolean(value); if (!enabled) restore(); return enabled; },
-        clear() { cache.clear(); reelCache.clear(); },
+        clear() { cache.clear(); reelCache.clear(); mediaRegistry.clear(); },
+        scanMedia, listMedia,
+        clearMedia() { mediaRegistry.clear(); },
         stats() { for (const [k,v] of cache) if (Date.now() - v.time >= TTL) cache.delete(k); for (const [k,v] of reelCache) if (Date.now() - v.time >= TTL) reelCache.delete(k); return {version:VERSION, enabled, debug, cacheKeys:cache.size, reelCacheKeys:reelCache.size, maxKeys:MAX_KEYS}; }
     });
     Object.defineProperty(window, SLOT, {value:controls});
+    Object.defineProperty(window, 'NorvakMediaManager', {value:controls, configurable:true});
     Object.defineProperty(window, 'NorvakImageSaver', {value:controls, configurable:true});
 })();
