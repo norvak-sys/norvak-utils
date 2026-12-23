@@ -1,18 +1,18 @@
 // ==UserScript==
-// @name         NORVAK Image Saver – Instagram (DEV)
+// @name         NORVAK Image Saver – Instagram
 // @namespace    https://github.com/norvak-sys
-// @version      2.2.0-rc.1
+// @version      2.2.0
 // @description  Restore image right-click access and select the highest available Instagram image resolution.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
 // @grant        none
 // @license      MIT
-// @updateURL    none
-// @downloadURL  none
+// @updateURL    https://raw.githubusercontent.com/norvak-sys/norvak-utils/main/userscripts/instagram-image-saver/instagram-image-saver.user.js
+// @downloadURL  https://raw.githubusercontent.com/norvak-sys/norvak-utils/main/userscripts/instagram-image-saver/instagram-image-saver.user.js
 // ==/UserScript==
 (function () {
     'use strict';
-    const VERSION = '2.2.0-rc.1';
+    const VERSION = '2.2.0';
     const SLOT = Symbol.for('norvak.instagram.image-saver');
     if (window[SLOT]) return;
     const MAX_KEYS = 3000, TTL = 15 * 60 * 1000, MAX_JSON = 8 * 1024 * 1024;
@@ -268,10 +268,11 @@
         if ((img.currentSrc || img.src) !== best.url) {
             if (link) {
                 const original = img.currentSrc || img.src;
+                const originalCode = reelCode(link);
                 const probe = new Image();
                 probe.onload = () => {
                     if (!enabled || !img.isConnected || (img.currentSrc || img.src) !== original ||
-                        reelCode(img.closest('a[href*="/reel/"]')) !== reelCode(link)) return;
+                        reelCode(img.closest('a[href*="/reel/"]')) !== originalCode) return;
                     if (!compatible({width:img.naturalWidth,height:img.naturalHeight},
                         {width:probe.naturalWidth,height:probe.naturalHeight})) return;
                     img.removeAttribute('srcset');
