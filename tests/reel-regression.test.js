@@ -6,12 +6,13 @@ const source = fs.readFileSync(require('node:path').join(__dirname, '../userscri
 const url = name => 'https://scontent.cdninstagram.com/' + name + '.jpg';
 function boot() {
   let now = 1000, handler;
-  const probes = [], timers = new Map();
+  const probes = [], timers = new Map(), exposed = [];
+  let hits, cssStyle;
   let timer = 0;
   const window = {fetch: async () => {}};
   class XHR { send() {} }
   class Probe { constructor() { probes.push(this); } }
-  const link = {getAttribute: () => '/reel/ABCDE/'};
+  const link = {getAttribute: () => '/reel/ABCDE/', contains: () => true};
   const img = {
     tagName: 'IMG', src: url('base'), currentSrc: '', naturalWidth: 720,
     naturalHeight: 1280, isConnected: true, srcset: '',
@@ -19,10 +20,12 @@ function boot() {
   };
   const document = {
     addEventListener(type, cb) { if (type === 'mousedown') handler = cb; },
-    querySelectorAll: () => [], elementsFromPoint: () => [img]
+    querySelectorAll: () => [], elementsFromPoint: () => hits || [img],
+    body: {appendChild(el) {exposed.push(el);}},
+    createElement() {return {style:{}, naturalWidth:0,naturalHeight:0, listeners:{}, addEventListener(type,fn) {this.listeners[type]=fn;}, remove() {this.removed=true;}};}
   };
   const context = vm.createContext({window, XMLHttpRequest: XHR, document, URL, console,
-    Image: Probe, Date: {now: () => now}, setTimeout(fn) {timers.set(++timer, fn); return timer;},
+    Image: Probe, getComputedStyle: () => cssStyle, Date: {now: () => now}, setTimeout(fn) {timers.set(++timer, fn); return timer;},
     clearTimeout(id) {timers.delete(id);}
   });
   const marker = '    const controls = Object.freeze({';
@@ -31,7 +34,7 @@ function boot() {
   const h = window.testHooks;
   const add = (name, w, height, code = 'ABCDE') => h.rememberReel({code, media_type:2}, [h.candidate(url(name), w, height)]);
   return {h, img, link, probes, add, controls:window.NorvakImageSaver,
-    advance(ms) {now += ms;}, click() {handler({button:2,clientX:0,clientY:0});}};
+    exposed, css() {cssStyle={backgroundSize:'cover',backgroundImage:'url("'+url('base')+'")'}; hits=[{tagName:'DIV',closest:()=>link,getBoundingClientRect:()=>({width:100,height:100,left:0,top:0,right:100,bottom:100})}];}, expire() {for(const fn of timers.values()) fn(); timers.clear();}, advance(ms) {now += ms;}, click() {handler({button:2,clientX:0,clientY:0});}};
 }
 test('rejects downgrade, crop and unknown dimensions', () => {
   const {h} = boot(), base = {width:720,height:1280};
@@ -90,4 +93,23 @@ test('JSON parse handles invalid input and rejects foreign CDN', () => {
   assert.equal(b.h.candidate('https://cdninstagram.com.example.org/x.jpg',720,1280),null);
   b.h.parse(JSON.stringify({code:'ABCDE',media_type:2,image_versions2:{candidates:[{url:url('valid'),width:720,height:1280}]}}));
   assert.equal(b.h.reelCandidates(b.link)[0].url,url('valid'));
+});
+
+test('CSS upgrade waits for base dimensions even if probe loads first', () => {
+  const b=boot(); b.css(); b.add('large',1440,2560); b.click();
+  const img=b.exposed[0], probe=b.probes[0];
+  Object.assign(probe,{naturalWidth:1440,naturalHeight:2560}); probe.onload();
+  assert.equal(img.src,url('base'));
+  Object.assign(img,{naturalWidth:720,naturalHeight:1280}); img.listeners.load();
+  assert.equal(img.src,url('large'));
+});
+test('CSS probe failure and expired overlay retain original', () => {
+  const b=boot(); b.css(); b.add('large',1440,2560); b.click();
+  const img=b.exposed[0]; b.probes[0].onerror();
+  assert.equal(img.src,url('base'));
+  b.click(); const second=b.exposed[1];
+  Object.assign(second,{naturalWidth:720,naturalHeight:1280});
+  b.expire();
+  Object.assign(b.probes[1],{naturalWidth:1440,naturalHeight:2560}); b.probes[1].onload();
+  assert.equal(second.src,url('base')); assert.equal(second.removed,true);
 });
