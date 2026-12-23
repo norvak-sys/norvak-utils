@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NORVAK Image Saver – Instagram (DEV)
 // @namespace    https://github.com/norvak-sys
-// @version      2.1.1-dev.1
+// @version      2.1.1-dev.2
 // @description  Restore image right-click access and select the highest available Instagram image resolution.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
@@ -167,6 +167,8 @@
             const img = document.createElement('img');
             img.alt = '';
             img.draggable = false;
+            img.addEventListener('load', () => log('Reel image loaded', { source: img.src === raw ? 'css' : 'cache', width: img.naturalWidth, height: img.naturalHeight }));
+            img.addEventListener('error', () => log('Reel image load failed'));
             img.src = raw;
             Object.assign(img.style, {
                 position: 'fixed', left: x + 'px', top: y + 'px',
@@ -176,16 +178,21 @@
             // Keep the already loaded cover as fallback until a better candidate loads.
             if (best && best.url !== raw) {
                 const probe = new Image();
-                probe.onload = () => { if (reelImage === img) img.src = best.url; };
+                probe.onload = () => {
+                    log('Reel cache probe loaded', probe.naturalWidth, probe.naturalHeight, 'temporary image active:', reelImage === img);
+                    if (reelImage === img) img.src = best.url;
+                };
+                probe.onerror = () => log('Reel fallback: cache probe failed');
                 probe.src = best.url;
             }
             reelImage = img;
             document.body.appendChild(img);
-            log('Reel cover exposed', best?.width || 0, best?.height || 0);
+            log('Reel cover exposed', { source: 'css-background', host: cdn(raw).hostname, cacheWidth: best?.width || 0, cacheHeight: best?.height || 0, fallback: !best ? 'cache miss' : best.url === raw ? 'same URL' : 'cache probe pending' });
             clearTimeout(restoreTimer);
             restoreTimer = setTimeout(restore, 500);
-            return;
+            return true;
         }
+        return false;
     }
     function restore() {
         if (reelImage) { reelImage.remove(); reelImage = null; }
@@ -201,8 +208,10 @@
         if (!enabled || e.button !== 2) return;
         scanEmbedded();
         const elements = document.elementsFromPoint(e.clientX, e.clientY);
+        if (exposeReelCover(elements, e.clientX, e.clientY)) return;
         const index = elements.findIndex(el => el.tagName === 'IMG' && cdn(el.currentSrc || el.src));
-        if (index < 0) { exposeReelCover(elements, e.clientX, e.clientY); return; }
+        if (index < 0) return;
+        if (elements.some(el => el.closest('a[href*="/reel/"]'))) log('Reel fallback: no eligible CSS cover; using IMG');
         const img = elements[index], best = choose(img);
         if (!best) return;
         log('Selected resolution', best.width, best.height, 'cache keys:', cache.size);
