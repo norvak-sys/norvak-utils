@@ -1,18 +1,19 @@
 // ==UserScript==
 // @name         NORVAK Instagram Media Manager (DEV)
 // @namespace    https://github.com/norvak-sys
-// @version      3.0.0-beta.2
+// @version      3.0.0-beta.3
 // @description  Restore image right-click access and select the highest available Instagram image resolution.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
 // @grant        none
+// @noframes
 // @license      MIT
 // @updateURL    none
 // @downloadURL  none
 // ==/UserScript==
 (function () {
     'use strict';
-    const VERSION = '3.0.0-beta.2';
+    const VERSION = '3.0.0-beta.3';
     const SLOT = Symbol.for('norvak.instagram.image-saver');
     if (window[SLOT]) return;
     const MAX_KEYS = 3000, TTL = 15 * 60 * 1000, MAX_JSON = 8 * 1024 * 1024;
@@ -312,6 +313,8 @@
         while (mediaRegistry.size > MAX_MEDIA) mediaRegistry.delete(mediaRegistry.keys().next().value);
     }
     function scanMedia() {
+        if (!/\/reels\/?$/.test(location.pathname) || (registryPath && registryPath!==location.pathname)) return {scanned:0,registered:mediaRegistry.size,truncated:false};
+        registryPath=location.pathname;
         if (!enabled) return {scanned:0, registered:mediaRegistry.size, truncated:false};
         scanEmbedded();
         let scannedCount=0, nodes=0, truncated=false;
@@ -399,7 +402,7 @@
     const controls = Object.freeze({
         debug(value = true) { debug = Boolean(value); return debug; },
         enable(value = true) { enabled = Boolean(value); if (!enabled) { restore(); stopScanner(); } return enabled; },
-        clear() { stopScanner(); cache.clear(); reelCache.clear(); mediaRegistry.clear(); },
+        clear() { stopScanner(); cache.clear(); reelCache.clear(); mediaRegistry.clear(); registryPath=''; },
         scanMedia, listMedia, startScanner, pauseScanner, resumeScanner, stopScanner, scannerStatus,
         clearMedia() { stopScanner(); mediaRegistry.clear(); registryPath=''; },
         stats() { for (const [k,v] of cache) if (Date.now() - v.time >= TTL) cache.delete(k); for (const [k,v] of reelCache) if (Date.now() - v.time >= TTL) reelCache.delete(k); return {version:VERSION, enabled, debug, cacheKeys:cache.size, reelCacheKeys:reelCache.size, maxKeys:MAX_KEYS}; }
@@ -430,7 +433,7 @@
     }
     async function fetchMedia(m,signal){
         if(!cdn(m.best.url))throw Error('invalid-cdn');
-        const response=await fetch(m.best.url,{signal,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer'});
+        const response=await Reflect.apply(originalFetch,window,[m.best.url,{signal,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer'}]);
         if(!response.ok)throw Error('HTTP '+response.status);
         const type=(response.headers.get('content-type')||'').split(';')[0].trim().toLowerCase();
         const ext=({'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/avif':'avif'})[type];
@@ -453,7 +456,7 @@
                 if(signal.aborted)break;
                 if(mode==='zip'){if(total+f.bytes.length>DOWNLOAD_LIMIT)throw Error('archive-limit');total+=f.bytes.length;files.push(f);}
                 else saveBlob(new Blob([f.bytes],{type:f.type}),f.name);
-            }catch(e){if(signal.aborted)break;errors.push({code:m.code,error:String(e.message||e)});}
+            }catch(e){if(signal.aborted)break;errors.push({code:m.code,error:String(e.message||e)});if(/^HTTP (401|403|429)$/.test(e.message)||e.message==='archive-limit'){done++;progress(done,items.length,errors.length);break;}}
             done++;progress(done,items.length,errors.length);
         }
         if(!signal.aborted&&mode==='zip'&&files.length){
@@ -464,6 +467,8 @@
         return {done,errors,cancelled:signal.aborted};
     }
 
+    let uiClose=null;
+    const uiState={selected:new Set(),page:0,previews:false,quality:'0',shape:'all',order:'desc'};
     function mountManager() {
         if (!document.body || document.getElementById('norvak-media-manager')) return;
         const host=document.createElement('div');
@@ -473,13 +478,12 @@
         style.textContent=':host{all:initial;position:fixed;right:18px;bottom:18px;z-index:2147483646;color:#eaf5ff;font:14px system-ui} *{box-sizing:border-box} button,select{font:inherit;color:#eaf5ff;background:#111827;border:1px solid #334155;border-radius:6px;padding:8px;cursor:pointer} button:disabled{opacity:.45;cursor:default} button.primary{background:#00d9ff;color:#050b14;font-weight:700} button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #00d9ff} section{width:min(820px,calc(100vw - 36px));max-height:85vh;overflow:auto;background:#050b14;border:1px solid #334155;border-radius:12px;padding:16px;box-shadow:0 12px 40px #0009} header,.bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px} header strong{color:#00d9ff;letter-spacing:2px} .spacer{flex:1} .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px} article{background:#111827;border:1px solid #334155;border-radius:8px;padding:8px;min-width:0} article img{width:100%;height:160px;object-fit:contain;background:#050b14;border-radius:4px} article label{display:flex;gap:5px;align-items:center;margin-top:6px} small{color:#94a3b8} [hidden]{display:none!important}';
         shadow.appendChild(style);
         const make=(tag,text,parent)=>{const el=document.createElement(tag);if(text)el.textContent=text;if(parent)parent.appendChild(el);return el;};
-        const launch=make('button','NORVAK Media',shadow);launch.className='primary';
-        const panel=make('section','',shadow);panel.hidden=true;panel.setAttribute('aria-label','NORVAK Instagram Media Manager');
+        const panel=make('section','',shadow);panel.setAttribute('aria-label','NORVAK Instagram Media Manager');
         const header=make('header','',panel);make('strong','NORVAK',header);make('span','Instagram Media Manager',header);make('small',VERSION,header);make('span','',header).className='spacer';
         const close=make('button','Close',header);
         const bar=make('div','',panel);bar.className='bar';
         const button=(label,fn)=>{const b=make('button',label,bar);b.addEventListener('click',fn);return b;};
-        const selected=new Set();let page=0,refreshTimer,signature='',previews=false;
+        const selected=uiState.selected;let page=uiState.page,refreshTimer,signature='',previews=uiState.previews;
         const start=button('Start discovery',()=>{const result=startScanner();render(true);if(result.state!=='running'&&result.reason)status.textContent=result.reason;});start.className='primary';
         const pause=button('Pause',()=>{pauseScanner();render(true);});
         const resume=button('Resume',()=>{resumeScanner();render(true);});
@@ -493,6 +497,7 @@
         const quality=select('Minimum resolution',[['0','All resolutions'],['1','≥ 1 MP'],['2','≥ 2 MP'],['5','≥ 5 MP'],['10','≥ 10 MP']]);
         const shape=select('Aspect ratio',[['all','All formats'],['portrait','Portrait'],['square','Square'],['landscape','Landscape']]);
         const order=select('Sort order',[['desc','Highest first'],['asc','Lowest first']]);
+        quality.value=uiState.quality;shape.value=uiState.shape;order.value=uiState.order;
         const all=make('button','Select filtered',filters),none=make('button','Clear selection',filters);
         const gallery=make('div','',panel);gallery.className='grid';
         const footer=make('div','',panel);footer.className='bar';
@@ -543,12 +548,16 @@
         all.addEventListener('click',()=>{for(const m of filtered())selected.add(m.code);render(true);});
         none.addEventListener('click',()=>{selected.clear();render(true);});
         prev.addEventListener('click',()=>{page--;render(true);});next.addEventListener('click',()=>{page++;render(true);});
-        function hide(){panel.hidden=true;launch.hidden=false;clearInterval(refreshTimer);}
+        function hide(){if(controller){downloadStatus.textContent='Finish or cancel the download before closing.';return;}Object.assign(uiState,{page,previews,quality:quality.value,shape:shape.value,order:order.value});clearInterval(refreshTimer);host.remove();uiClose=null;}
         close.addEventListener('click',hide);
-        launch.addEventListener('click',()=>{panel.hidden=false;launch.hidden=true;render(true);refreshTimer=setInterval(()=>render(),1000);});
-        document.body.appendChild(host);
+        uiClose=hide;
+        document.body.appendChild(host);render(true);refreshTimer=setInterval(()=>render(),1000);
     }
-    if (document.readyState==='loading') document.addEventListener('DOMContentLoaded',mountManager,{once:true});
-    else mountManager();
+    window.addEventListener('keydown',e=>{
+        if(e.repeat||e.isComposing||e.defaultPrevented||!e.altKey||!e.shiftKey||e.ctrlKey||e.metaKey||e.code!=='KeyM')return;
+        if(e.target?.closest?.('input,textarea,select,[contenteditable=true]'))return;
+        if(!document.body)return;
+        e.preventDefault();if(uiClose)uiClose();else mountManager();
+    });
 
 })();
