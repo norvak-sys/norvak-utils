@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NORVAK Instagram Media Manager (DEV)
 // @namespace    https://github.com/norvak-sys
-// @version      3.0.0-beta.1
+// @version      3.0.0-beta.2
 // @description  Restore image right-click access and select the highest available Instagram image resolution.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
@@ -12,7 +12,7 @@
 // ==/UserScript==
 (function () {
     'use strict';
-    const VERSION = '3.0.0-beta.1';
+    const VERSION = '3.0.0-beta.2';
     const SLOT = Symbol.for('norvak.instagram.image-saver');
     if (window[SLOT]) return;
     const MAX_KEYS = 3000, TTL = 15 * 60 * 1000, MAX_JSON = 8 * 1024 * 1024;
@@ -349,80 +349,59 @@
             best:entry.variants[0] ? {...entry.variants[0]} : null
         })).sort((a,b)=>b.best.width*b.best.height-a.best.width*a.best.height || a.code.localeCompare(b.code));
     }
-    const scanner = {state:'idle', reason:null, steps:0, stagnant:0, started:0, elapsed:0};
-    let scanTimer, observer, generation=0, scanPath='', dirty=false, lastCount=0, lastHeight=0;
-    const SCAN_INTERVAL=1500, MAX_STEPS=200, MAX_DURATION=300000, MAX_STAGNANT=8;
-    function scannerStatus() {
-        return {...scanner, registered:mediaRegistry.size, elapsed:scanner.elapsed+(scanner.state==='running'?Date.now()-scanner.started:0)};
+    const scanner={state:'idle',reason:null,steps:0,started:0,elapsed:0};
+    let scanTimer,observer,generation=0,scanPath='',registryPath='';
+    function scannerStatus(){
+        return {...scanner,registered:mediaRegistry.size,elapsed:scanner.elapsed+(scanner.state==='running'?Date.now()-scanner.started:0)};
     }
-    function detachScanner() {
-        generation++;
-        clearTimeout(scanTimer);
-        observer?.disconnect();
-        observer=null;
-        if (scanner.state==='running') scanner.elapsed+=Date.now()-scanner.started;
+    function finishScanner(reason,state='stopped'){
+        generation++;clearTimeout(scanTimer);scanTimer=null;observer?.disconnect();observer=null;
+        if(scanner.state==='running')scanner.elapsed+=Date.now()-scanner.started;
+        scanner.state=state;scanner.reason=reason;return scannerStatus();
     }
-    function finishScanner(reason, state='stopped') {
-        detachScanner();
-        scanner.state=state; scanner.reason=reason;
-        return scannerStatus();
+    function tickScanner(token){
+        if(token!==generation||scanner.state!=='running')return;
+        scanTimer=null;
+        try{
+            if(!enabled)return finishScanner('disabled');
+            if(location.pathname!==scanPath)return finishScanner('navigation');
+            const result=scanMedia();scanner.steps++;
+            if(result.truncated)return finishScanner('dom-limit');
+            if(mediaRegistry.size>=MAX_MEDIA)return finishScanner('registry-limit');
+        }catch(e){finishScanner('scan-error');}
     }
-    function tickScanner(token) {
-        if (token!==generation || scanner.state!=='running') return;
-        try {
-            if (!enabled) return finishScanner('disabled');
-            if (location.pathname!==scanPath) return finishScanner('navigation');
-            if (scannerStatus().elapsed>=MAX_DURATION) return finishScanner('time-limit');
-            const result=scanMedia();
-            scanner.steps++;
-            const root=document.scrollingElement;
-            if (!root) return finishScanner('no-scroll-root');
-            const height=root.scrollHeight;
-            const bottom=root.scrollTop+root.clientHeight>=height-4;
-            if (result.truncated) return finishScanner('dom-limit');
-            if (mediaRegistry.size>=MAX_MEDIA) return finishScanner('registry-limit');
-            if (scanner.steps>=MAX_STEPS) return finishScanner('step-limit');
-            scanner.stagnant=bottom && lastCount===mediaRegistry.size && lastHeight===height ? scanner.stagnant+1 : 0;
-            lastCount=mediaRegistry.size; lastHeight=height;
-            if (scanner.stagnant>=MAX_STAGNANT) return finishScanner('no-new-media','completed');
-            dirty=false;
-            if (!bottom) root.scrollTop=Math.min(height,root.scrollTop+Math.max(300,Math.floor(root.clientHeight*0.8)));
-            scanTimer=setTimeout(()=>tickScanner(token),SCAN_INTERVAL);
-        } catch(e) {log('Scanner failed',e.name);finishScanner('scan-error');}
-    }
-    function activateScanner() {
-        scanner.state='running'; scanner.reason=null; scanner.started=Date.now();
+    function activateScanner(){
+        scanner.state='running';scanner.reason=null;scanner.started=Date.now();
         const token=++generation;
-        observer=new MutationObserver(()=>{dirty=true;});
-        observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['src','href','style']});
-        tickScanner(token);
-        return scannerStatus();
+        observer=new MutationObserver(records=>{
+            if(token!==generation||scanner.state!=='running')return;
+            if(location.pathname!==scanPath){finishScanner('navigation');return;}
+            if(!records.some(r=>r.type==='childList'||r.type==='attributes'))return;
+            if(scanTimer==null)scanTimer=setTimeout(()=>tickScanner(token),250);
+        });
+        observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['src','srcset','href','style']});
+        tickScanner(token);return scannerStatus();
     }
-    function startScanner() {
-        if (scanner.state==='running' || scanner.state==='paused') return scannerStatus();
-        if (!enabled || !document.documentElement || !/\/reels\/?$/.test(location.pathname)) return {...scannerStatus(),reason:'open-reel-overview'};
-        mediaRegistry.clear();
-        Object.assign(scanner,{steps:0,stagnant:0,elapsed:0});
-        scanPath=location.pathname; lastCount=0; lastHeight=0;
+    function startScanner(){
+        if(['running','paused'].includes(scanner.state))return scannerStatus();
+        if(!enabled||!document.documentElement||!/\/reels\/?$/.test(location.pathname))return {...scannerStatus(),reason:'open-reel-overview'};
+        if(registryPath&&registryPath!==location.pathname)return {...scannerStatus(),reason:'clear-registry-before-changing-profile'};
+        registryPath=scanPath=location.pathname;
         return activateScanner();
     }
-    function pauseScanner() {
-        return scanner.state==='running'?finishScanner('user-pause','paused'):scannerStatus();
-    }
-    function resumeScanner() {
-        if (scanner.state!=='paused') return scannerStatus();
-        if (!enabled || location.pathname!==scanPath) return finishScanner('navigation-or-disabled');
+    function pauseScanner(){return scanner.state==='running'?finishScanner('user-pause','paused'):scannerStatus();}
+    function resumeScanner(){
+        if(scanner.state!=='paused')return scannerStatus();
+        if(!enabled||location.pathname!==scanPath)return finishScanner('navigation-or-disabled');
         return activateScanner();
     }
-    function stopScanner() {
-        return ['running','paused'].includes(scanner.state)?finishScanner('user-stop'):scannerStatus();
-    }
+    function stopScanner(){return ['running','paused'].includes(scanner.state)?finishScanner('user-stop'):scannerStatus();}
     const controls = Object.freeze({
         debug(value = true) { debug = Boolean(value); return debug; },
         enable(value = true) { enabled = Boolean(value); if (!enabled) { restore(); stopScanner(); } return enabled; },
         clear() { stopScanner(); cache.clear(); reelCache.clear(); mediaRegistry.clear(); },
         scanMedia, listMedia, startScanner, pauseScanner, resumeScanner, stopScanner, scannerStatus,
-        clearMedia() { stopScanner(); mediaRegistry.clear(); },
+        clearMedia() { stopScanner(); mediaRegistry.clear(); registryPath=''; },
         stats() { for (const [k,v] of cache) if (Date.now() - v.time >= TTL) cache.delete(k); for (const [k,v] of reelCache) if (Date.now() - v.time >= TTL) reelCache.delete(k); return {version:VERSION, enabled, debug, cacheKeys:cache.size, reelCacheKeys:reelCache.size, maxKeys:MAX_KEYS}; }
     });
     Object.defineProperty(window, SLOT, {value:controls});
@@ -500,12 +479,14 @@
         const close=make('button','Close',header);
         const bar=make('div','',panel);bar.className='bar';
         const button=(label,fn)=>{const b=make('button',label,bar);b.addEventListener('click',fn);return b;};
-        const selected=new Set();let page=0,refreshTimer,signature='';
-        const start=button('Scan profile',()=>{const result=startScanner();if(result.state==='running'){selected.clear();page=0;}render(true);});start.className='primary';
+        const selected=new Set();let page=0,refreshTimer,signature='',previews=false;
+        const start=button('Start discovery',()=>{const result=startScanner();render(true);if(result.state!=='running'&&result.reason)status.textContent=result.reason;});start.className='primary';
         const pause=button('Pause',()=>{pauseScanner();render(true);});
         const resume=button('Resume',()=>{resumeScanner();render(true);});
         const stop=button('Stop',()=>{stopScanner();render(true);});
-        button('Scan loaded',()=>{scanMedia();render(true);});
+        button('Scan loaded',()=>{if(!registryPath||registryPath===location.pathname){registryPath=location.pathname;scanMedia();}render(true);});
+        button('Clear registry',()=>{stopScanner();mediaRegistry.clear();registryPath='';selected.clear();page=0;render(true);});
+        button('Toggle previews',()=>{previews=!previews;render(true);});
         const status=make('p','',panel);status.setAttribute('role','status');
         const filters=make('div','',panel);filters.className='bar';
         function select(label,options){const el=make('select','',filters);el.setAttribute('aria-label',label);for(const [v,t] of options){const o=make('option',t,el);o.value=v;}el.addEventListener('change',()=>{page=0;render(true);});return el;}
@@ -549,7 +530,7 @@
             const sig=JSON.stringify(visible.map(m=>[m.code,m.best.url,m.best.width,m.best.height,selected.has(m.code)]));
             if(force||sig!==signature){signature=sig;gallery.replaceChildren();for(const m of visible){
                 const card=make('article','',gallery),img=make('img','',card);
-                img.loading='lazy';img.referrerPolicy='no-referrer';img.alt='Reel '+m.code;img.src=m.best.url;
+                img.loading='lazy';img.referrerPolicy='no-referrer';img.alt='Reel '+m.code;if(previews)img.src=m.best.url;else img.hidden=true;
                 const label=make('label','',card),check=make('input','',label);check.type='checkbox';check.checked=selected.has(m.code);
                 make('span',m.best.width&&m.best.height?m.best.width+' × '+m.best.height:'Unknown resolution',label);
                 check.addEventListener('change',()=>{if(check.checked)selected.add(m.code);else selected.delete(m.code);selection.textContent=selected.size+' selected';});
