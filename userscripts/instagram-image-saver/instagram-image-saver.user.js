@@ -1,0 +1,190 @@
+// ==UserScript==
+// @name         NORVAK Image Saver – Instagram
+// @namespace    https://github.com/norvak-sys
+// @version      2.1.0
+// @description  Restore image right-click access and select the highest available Instagram image resolution.
+// @match        https://www.instagram.com/*
+// @run-at       document-start
+// @grant        none
+// @license      MIT
+// @updateURL    https://raw.githubusercontent.com/norvak-sys/norvak-utils/main/userscripts/instagram-image-saver/instagram-image-saver.user.js
+// @downloadURL  https://raw.githubusercontent.com/norvak-sys/norvak-utils/main/userscripts/instagram-image-saver/instagram-image-saver.user.js
+// ==/UserScript==
+(function () {
+    'use strict';
+    const SLOT = Symbol.for('norvak.instagram.image-saver');
+    if (window[SLOT]) return;
+    const MAX_KEYS = 3000, TTL = 15 * 60 * 1000, MAX_JSON = 8 * 1024 * 1024;
+    const cache = new Map(), scanned = new WeakSet(), overlays = new Map();
+    let debug = false, enabled = true, restoreTimer;
+    const log = (...args) => { if (debug) console.debug('[NORVAK Image Saver]', ...args); };
+    function cdn(raw) {
+        try {
+            const u = new URL(raw);
+            if (u.protocol !== 'https:' || u.username || u.password || u.port) return null;
+            if (!['cdninstagram.com', 'fbcdn.net'].some(h => u.hostname === h || u.hostname.endsWith('.' + h))) return null;
+            return u;
+        } catch { return null; }
+    }
+    function key(raw) {
+        const u = cdn(raw);
+        if (!u) return null;
+        const name = u.pathname.split('/').pop();
+        return name && /\.(jpe?g|webp|png|heic|avif)$/i.test(name) ? name.replace(/\.[^.]+$/, '') : null;
+    }
+    function candidate(raw, w, h) {
+        const u = cdn(raw);
+        if (!u) return null;
+        w = Number(w); h = Number(h);
+        return { url: u.href, width: Number.isFinite(w) && w > 0 ? w : 0, height: Number.isFinite(h) && h > 0 ? h : 0 };
+    }
+    function rank(items, ratio = 0) {
+        const score = c => c.width * (c.height || (ratio > 0 ? c.width / ratio : c.width));
+        return items.filter(Boolean).reduce((a, b) => !a || score(b) > score(a) ? b : a, null);
+    }
+    function remember(items) {
+        items = items.filter(Boolean);
+        const best = rank(items);
+        if (!best) return;
+        const now = Date.now();
+        for (const k of new Set(items.map(c => key(c.url)).filter(Boolean))) {
+            const old = cache.get(k);
+            const selected = old && now - old.time < TTL ? rank([best, old.best]) : best;
+            cache.delete(k); cache.set(k, { best: selected, time: now });
+        }
+        while (cache.size > MAX_KEYS) cache.delete(cache.keys().next().value);
+    }
+    function lookup(raw) {
+        const k = key(raw), entry = cache.get(k);
+        if (!entry) return null;
+        cache.delete(k);
+        if (Date.now() - entry.time >= TTL) return null;
+        cache.set(k, entry);
+        return entry.best;
+    }
+    function scanJson(root) {
+        const stack = [[root, 0]];
+        let count = 0;
+        while (stack.length && count++ < 100000) {
+            const [o, depth] = stack.pop();
+            if (!o || typeof o !== 'object' || depth > 30) continue;
+            const items = [];
+            if (Array.isArray(o.image_versions2?.candidates)) {
+                for (const c of o.image_versions2.candidates) if (c) items.push(candidate(c.url, c.width, c.height));
+            }
+            if (Array.isArray(o.display_resources)) {
+                for (const c of o.display_resources) if (c) items.push(candidate(c.src, c.config_width, c.config_height));
+            }
+            if (typeof o.display_url === 'string') items.push(candidate(o.display_url, o.dimensions?.width, o.dimensions?.height));
+            remember(items);
+            for (const v of Object.values(o)) if (v && typeof v === 'object') stack.push([v, depth + 1]);
+        }
+    }
+    function parse(raw) {
+        if (typeof raw !== 'string' || raw.length > MAX_JSON) return;
+        try { scanJson(JSON.parse(raw.replace(/^for\s*\(\s*;\s*;\s*\)\s*;\s*/, ''))); }
+        catch (e) { log('JSON parsing failed', e.name); }
+    }
+    function relevant(raw) {
+        try { const u = new URL(raw, location.href); return u.protocol === 'https:' && (u.hostname === 'instagram.com' || u.hostname.endsWith('.instagram.com')); }
+        catch { return false; }
+    }
+    const originalFetch = window.fetch;
+    window.fetch = function (...args) {
+        const promise = Reflect.apply(originalFetch, this, args);
+        promise.then(res => {
+            if (!enabled || !relevant(res.url) || !/json/i.test(res.headers.get('content-type') || '')) return;
+            const length = Number(res.headers.get('content-length'));
+            if (length > MAX_JSON) return;
+            const reader = res.clone().body?.getReader();
+            if (!reader) return;
+            (async () => {
+                let size = 0, raw = ''; const decoder = new TextDecoder();
+                try {
+                    while (true) {
+                        const {done, value} = await reader.read();
+                        if (done) break;
+                        size += value.byteLength;
+                        if (size > MAX_JSON) { void reader.cancel().catch(() => {}); return; }
+                        raw += decoder.decode(value, {stream:true});
+                    }
+                    parse(raw + decoder.decode());
+                } finally { reader.releaseLock(); }
+            })().catch(e => log('Fetch inspection failed', e.name));
+        }).catch(e => log('Fetch observation failed', e.name));
+        return promise;
+    };
+    const originalSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function (...args) {
+        const inspect = () => {
+            if (!enabled || !relevant(this.responseURL)) return;
+            try {
+                if (this.responseType === 'json') scanJson(this.response);
+                else if (!this.responseType || this.responseType === 'text') parse(this.responseText);
+            } catch (e) { log('XHR inspection failed', e.name); }
+        };
+        this.addEventListener('loadend', inspect, {once:true});
+        try { return Reflect.apply(originalSend, this, args); }
+        catch (e) { this.removeEventListener('loadend', inspect); throw e; }
+    };
+    function scanEmbedded() {
+        for (const script of document.querySelectorAll('script[type="application/json"]')) {
+            if (scanned.has(script)) continue;
+            const raw = script.textContent;
+            if (!raw) continue;
+            scanned.add(script);
+            if (/cdninstagram\.com|fbcdn\.net/.test(raw)) parse(raw);
+        }
+    }
+    function choose(img) {
+        const ratio = img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight : 0;
+        const current = img.currentSrc || img.src;
+        const items = [candidate(current, img.naturalWidth, img.naturalHeight), lookup(current), lookup(img.src)];
+        for (const entry of (img.srcset || '').split(',')) {
+            const [url, descriptor] = entry.trim().split(/\s+/);
+            if (!url) continue;
+            let width = 0;
+            if (/^\d+w$/.test(descriptor || '')) width = parseInt(descriptor, 10);
+            else if (/^\d+(\.\d+)?x$/.test(descriptor || '')) width = img.clientWidth * parseFloat(descriptor);
+            items.push(candidate(url, width, ratio ? width / ratio : 0), lookup(url));
+        }
+        return rank(items, ratio);
+    }
+    function restore() {
+        for (const [el, old] of overlays) {
+            if (el.style.getPropertyValue('pointer-events') !== 'none') continue;
+            if (old.value) el.style.setProperty('pointer-events', old.value, old.priority);
+            else el.style.removeProperty('pointer-events');
+        }
+        overlays.clear();
+    }
+    document.addEventListener('mousedown', e => {
+        if (!enabled || e.button !== 2) return;
+        scanEmbedded();
+        const elements = document.elementsFromPoint(e.clientX, e.clientY);
+        const index = elements.findIndex(el => el.tagName === 'IMG' && cdn(el.currentSrc || el.src));
+        if (index < 0) return;
+        const img = elements[index], best = choose(img);
+        if (!best) return;
+        log('Selected resolution', best.width, best.height, 'cache keys:', cache.size);
+        if ((img.currentSrc || img.src) !== best.url) {
+            img.removeAttribute('srcset');
+            img.src = best.url;
+        }
+        for (const el of elements.slice(0, index)) {
+            if (el.contains(img) || overlays.has(el)) continue;
+            overlays.set(el, {value:el.style.getPropertyValue('pointer-events'), priority:el.style.getPropertyPriority('pointer-events')});
+            el.style.setProperty('pointer-events', 'none', 'important');
+        }
+        clearTimeout(restoreTimer);
+        restoreTimer = setTimeout(restore, 500);
+    }, true);
+    const controls = Object.freeze({
+        debug(value = true) { debug = Boolean(value); return debug; },
+        enable(value = true) { enabled = Boolean(value); if (!enabled) restore(); return enabled; },
+        clear() { cache.clear(); },
+        stats() { for (const [k,v] of cache) if (Date.now() - v.time >= TTL) cache.delete(k); return {enabled, debug, cacheKeys:cache.size, maxKeys:MAX_KEYS}; }
+    });
+    Object.defineProperty(window, SLOT, {value:controls});
+    Object.defineProperty(window, 'NorvakImageSaver', {value:controls, configurable:true});
+})();
