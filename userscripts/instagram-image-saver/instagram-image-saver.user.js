@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NORVAK Image Saver – Instagram (DEV)
 // @namespace    https://github.com/norvak-sys
-// @version      2.1.1-dev.3
+// @version      2.1.1-dev.4
 // @description  Restore image right-click access and select the highest available Instagram image resolution.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
@@ -74,7 +74,7 @@
         if (!valid.length) return;
         const old = reelCache.get(code), now = Date.now();
         const all = [...valid, ...(old && now - old.time < TTL ? old.items : [])];
-        const unique = [...new Map(all.map(c => [c.url, c])).values()]
+        const unique = [...new Map([...all].reverse().map(c => [`${c.width}x${c.height}`, c])).values()]
             .sort((a,b) => b.width*b.height - a.width*a.height).slice(0, 12);
         reelCache.delete(code);
         reelCache.set(code, {time: now, items: unique});
@@ -109,10 +109,13 @@
             for (const v of Object.values(o)) if (v && typeof v === 'object') stack.push([v, depth + 1]);
         }
     }
-    function parse(raw) {
+    function parse(raw, source = 'unknown') {
         if (typeof raw !== 'string' || raw.length > MAX_JSON) return;
-        try { scanJson(JSON.parse(raw.replace(/^for\s*\(\s*;\s*;\s*\)\s*;\s*/, ''))); }
-        catch (e) { log('JSON parsing failed', e.name); }
+        if (!raw.trim()) return;
+        let parsed;
+        try { parsed = JSON.parse(raw.replace(/^for\s*\(\s*;\s*;\s*\)\s*;\s*/, '')); }
+        catch (e) { log('JSON parsing failed', {source, error:e.name, characters:raw.length}); return; }
+        scanJson(parsed);
     }
     function relevant(raw) {
         try { const u = new URL(raw, location.href); return u.protocol === 'https:' && (u.hostname === 'instagram.com' || u.hostname.endsWith('.instagram.com')); }
@@ -137,7 +140,7 @@
                         if (size > MAX_JSON) { void reader.cancel().catch(() => {}); return; }
                         raw += decoder.decode(value, {stream:true});
                     }
-                    parse(raw + decoder.decode());
+                    parse(raw + decoder.decode(), 'fetch');
                 } finally { reader.releaseLock(); }
             })().catch(e => log('Fetch inspection failed', e.name));
         }).catch(e => log('Fetch observation failed', e.name));
@@ -149,7 +152,7 @@
             if (!enabled || !relevant(this.responseURL)) return;
             try {
                 if (this.responseType === 'json') scanJson(this.response);
-                else if (!this.responseType || this.responseType === 'text') parse(this.responseText);
+                else if (!this.responseType || this.responseType === 'text') parse(this.responseText, 'xhr');
             } catch (e) { log('XHR inspection failed', e.name); }
         };
         this.addEventListener('loadend', inspect, {once:true});
@@ -162,8 +165,17 @@
             const raw = script.textContent;
             if (!raw) continue;
             scanned.add(script);
-            if (/cdninstagram\.com|fbcdn\.net/.test(raw)) parse(raw);
+            if (/cdninstagram\.com|fbcdn\.net/.test(raw)) parse(raw, 'embedded');
         }
+    }
+    function compatible(base, next) {
+        return Boolean(base && next && base.width > 0 && base.height > 0 &&
+            next.width >= base.width && next.height >= base.height &&
+            Math.abs((next.width / next.height) / (base.width / base.height) - 1) <= 0.02);
+    }
+    function chooseReel(img, link) {
+        const base = candidate(img.currentSrc || img.src, img.naturalWidth, img.naturalHeight);
+        return rank([base, ...reelCandidates(link).filter(c => compatible(base, c))]);
     }
     function choose(img) {
         const ratio = img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight : 0;
@@ -209,7 +221,9 @@
                 const probe = new Image();
                 probe.onload = () => {
                     log('Reel cache probe loaded', probe.naturalWidth, probe.naturalHeight, 'temporary image active:', reelImage === img);
-                    if (reelImage === img) img.src = best.url;
+                    const base = {width:img.naturalWidth, height:img.naturalHeight};
+                    const next = {width:probe.naturalWidth, height:probe.naturalHeight};
+                    if (reelImage === img && compatible(base, next)) img.src = best.url;
                 };
                 probe.onerror = () => log('Reel fallback: cache probe failed');
                 probe.src = best.url;
@@ -243,7 +257,7 @@
         if (elements.some(el => el.closest('a[href*="/reel/"]'))) log('Reel fallback: no eligible CSS cover; using IMG');
         const img = elements[index];
         const link = img.closest('a[href*="/reel/"]');
-        const best = rank([choose(img), ...(link ? reelCandidates(link) : [])]);
+        const best = link ? chooseReel(img, link) : choose(img);
         if (!best) return;
         log('Selected resolution', best.width, best.height, 'cache keys:', cache.size);
         if ((img.currentSrc || img.src) !== best.url) {
@@ -262,7 +276,7 @@
         debug(value = true) { debug = Boolean(value); return debug; },
         enable(value = true) { enabled = Boolean(value); if (!enabled) restore(); return enabled; },
         clear() { cache.clear(); reelCache.clear(); },
-        stats() { for (const [k,v] of cache) if (Date.now() - v.time >= TTL) cache.delete(k); return {enabled, debug, cacheKeys:cache.size, reelCacheKeys:reelCache.size, maxKeys:MAX_KEYS}; }
+        stats() { for (const [k,v] of cache) if (Date.now() - v.time >= TTL) cache.delete(k); for (const [k,v] of reelCache) if (Date.now() - v.time >= TTL) reelCache.delete(k); return {enabled, debug, cacheKeys:cache.size, reelCacheKeys:reelCache.size, maxKeys:MAX_KEYS}; }
     });
     Object.defineProperty(window, SLOT, {value:controls});
     Object.defineProperty(window, 'NorvakImageSaver', {value:controls, configurable:true});
