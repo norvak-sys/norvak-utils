@@ -9,7 +9,7 @@ function boot() {
   const probes = [], timers = new Map(), exposed = [];
   let hits, cssStyle;
   let timer = 0;
-  const window = {fetch: async () => {}};
+  const window = {fetch: async () => {}, addEventListener() {}};
   class XHR { send() {} }
   class Probe { constructor() { probes.push(this); } }
   const link = {getAttribute: () => '/reel/ABCDE/', contains: () => true};
