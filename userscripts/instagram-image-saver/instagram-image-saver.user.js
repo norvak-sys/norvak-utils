@@ -1,14 +1,14 @@
 // ==UserScript==
-// @name         NORVAK Image Saver – Instagram
+// @name         NORVAK Image Saver – Instagram (DEV)
 // @namespace    https://github.com/norvak-sys
-// @version      2.1.0
+// @version      2.1.1-dev.1
 // @description  Restore image right-click access and select the highest available Instagram image resolution.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
 // @grant        none
 // @license      MIT
-// @updateURL    https://raw.githubusercontent.com/norvak-sys/norvak-utils/main/userscripts/instagram-image-saver/instagram-image-saver.user.js
-// @downloadURL  https://raw.githubusercontent.com/norvak-sys/norvak-utils/main/userscripts/instagram-image-saver/instagram-image-saver.user.js
+// @updateURL    none
+// @downloadURL  none
 // ==/UserScript==
 (function () {
     'use strict';
@@ -16,7 +16,7 @@
     if (window[SLOT]) return;
     const MAX_KEYS = 3000, TTL = 15 * 60 * 1000, MAX_JSON = 8 * 1024 * 1024;
     const cache = new Map(), scanned = new WeakSet(), overlays = new Map();
-    let debug = false, enabled = true, restoreTimer;
+    let debug = false, enabled = true, restoreTimer, reelImage;
     const log = (...args) => { if (debug) console.debug('[NORVAK Image Saver]', ...args); };
     function cdn(raw) {
         try {
@@ -150,7 +150,45 @@
         }
         return rank(items, ratio);
     }
+    function exposeReelCover(elements, x, y) {
+        const link = elements.map(el => el.closest('a[href*="/reel/"]')).find(Boolean);
+        if (!link) return;
+        for (const el of elements) {
+            if (el.tagName !== 'DIV' || !link.contains(el)) continue;
+            const style = getComputedStyle(el);
+            if (style.backgroundSize !== 'cover') continue;
+            const match = /^url\((?:"([^"]+)"|'([^']+)'|([^()]+))\)$/.exec(style.backgroundImage);
+            const raw = match && (match[1] || match[2] || match[3]);
+            if (!raw || !key(raw)) continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0 ||
+                x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom) continue;
+            const best = lookup(raw);
+            const img = document.createElement('img');
+            img.alt = '';
+            img.draggable = false;
+            img.src = raw;
+            Object.assign(img.style, {
+                position: 'fixed', left: x + 'px', top: y + 'px',
+                width: '1px', height: '1px', opacity: '0',
+                zIndex: '2147483647', pointerEvents: 'auto'
+            });
+            // Keep the already loaded cover as fallback until a better candidate loads.
+            if (best && best.url !== raw) {
+                const probe = new Image();
+                probe.onload = () => { if (reelImage === img) img.src = best.url; };
+                probe.src = best.url;
+            }
+            reelImage = img;
+            document.body.appendChild(img);
+            log('Reel cover exposed', best?.width || 0, best?.height || 0);
+            clearTimeout(restoreTimer);
+            restoreTimer = setTimeout(restore, 500);
+            return;
+        }
+    }
     function restore() {
+        if (reelImage) { reelImage.remove(); reelImage = null; }
         for (const [el, old] of overlays) {
             if (el.style.getPropertyValue('pointer-events') !== 'none') continue;
             if (old.value) el.style.setProperty('pointer-events', old.value, old.priority);
@@ -159,11 +197,12 @@
         overlays.clear();
     }
     document.addEventListener('mousedown', e => {
+        if (reelImage) restore();
         if (!enabled || e.button !== 2) return;
         scanEmbedded();
         const elements = document.elementsFromPoint(e.clientX, e.clientY);
         const index = elements.findIndex(el => el.tagName === 'IMG' && cdn(el.currentSrc || el.src));
-        if (index < 0) return;
+        if (index < 0) { exposeReelCover(elements, e.clientX, e.clientY); return; }
         const img = elements[index], best = choose(img);
         if (!best) return;
         log('Selected resolution', best.width, best.height, 'cache keys:', cache.size);
