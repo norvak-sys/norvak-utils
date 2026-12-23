@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NORVAK Image Saver – Instagram (DEV)
 // @namespace    https://github.com/norvak-sys
-// @version      2.1.1-dev.4
+// @version      2.2.0-rc.1
 // @description  Restore image right-click access and select the highest available Instagram image resolution.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
@@ -12,6 +12,7 @@
 // ==/UserScript==
 (function () {
     'use strict';
+    const VERSION = '2.2.0-rc.1';
     const SLOT = Symbol.for('norvak.instagram.image-saver');
     if (window[SLOT]) return;
     const MAX_KEYS = 3000, TTL = 15 * 60 * 1000, MAX_JSON = 8 * 1024 * 1024;
@@ -223,7 +224,11 @@
                     log('Reel cache probe loaded', probe.naturalWidth, probe.naturalHeight, 'temporary image active:', reelImage === img);
                     const base = {width:img.naturalWidth, height:img.naturalHeight};
                     const next = {width:probe.naturalWidth, height:probe.naturalHeight};
-                    if (reelImage === img && compatible(base, next)) img.src = best.url;
+                    const apply = () => {
+                        if (reelImage === img && compatible({width:img.naturalWidth,height:img.naturalHeight}, next)) img.src = best.url;
+                    };
+                    if (base.width > 0 && base.height > 0) apply();
+                    else img.addEventListener('load', apply, {once:true});
                 };
                 probe.onerror = () => log('Reel fallback: cache probe failed');
                 probe.src = best.url;
@@ -261,8 +266,23 @@
         if (!best) return;
         log('Selected resolution', best.width, best.height, 'cache keys:', cache.size);
         if ((img.currentSrc || img.src) !== best.url) {
-            img.removeAttribute('srcset');
-            img.src = best.url;
+            if (link) {
+                const original = img.currentSrc || img.src;
+                const probe = new Image();
+                probe.onload = () => {
+                    if (!enabled || !img.isConnected || (img.currentSrc || img.src) !== original ||
+                        reelCode(img.closest('a[href*="/reel/"]')) !== reelCode(link)) return;
+                    if (!compatible({width:img.naturalWidth,height:img.naturalHeight},
+                        {width:probe.naturalWidth,height:probe.naturalHeight})) return;
+                    img.removeAttribute('srcset');
+                    img.src = best.url;
+                };
+                probe.onerror = () => log('Reel fallback: IMG probe failed');
+                probe.src = best.url;
+            } else {
+                img.removeAttribute('srcset');
+                img.src = best.url;
+            }
         }
         for (const el of elements.slice(0, index)) {
             if (el.contains(img) || overlays.has(el)) continue;
@@ -276,7 +296,7 @@
         debug(value = true) { debug = Boolean(value); return debug; },
         enable(value = true) { enabled = Boolean(value); if (!enabled) restore(); return enabled; },
         clear() { cache.clear(); reelCache.clear(); },
-        stats() { for (const [k,v] of cache) if (Date.now() - v.time >= TTL) cache.delete(k); for (const [k,v] of reelCache) if (Date.now() - v.time >= TTL) reelCache.delete(k); return {enabled, debug, cacheKeys:cache.size, reelCacheKeys:reelCache.size, maxKeys:MAX_KEYS}; }
+        stats() { for (const [k,v] of cache) if (Date.now() - v.time >= TTL) cache.delete(k); for (const [k,v] of reelCache) if (Date.now() - v.time >= TTL) reelCache.delete(k); return {version:VERSION, enabled, debug, cacheKeys:cache.size, reelCacheKeys:reelCache.size, maxKeys:MAX_KEYS}; }
     });
     Object.defineProperty(window, SLOT, {value:controls});
     Object.defineProperty(window, 'NorvakImageSaver', {value:controls, configurable:true});
