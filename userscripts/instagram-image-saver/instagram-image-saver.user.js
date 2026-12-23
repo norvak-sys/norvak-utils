@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NORVAK Image Saver – Instagram (DEV)
 // @namespace    https://github.com/norvak-sys
-// @version      2.1.1-dev.2
+// @version      2.1.1-dev.3
 // @description  Restore image right-click access and select the highest available Instagram image resolution.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
@@ -15,6 +15,7 @@
     const SLOT = Symbol.for('norvak.instagram.image-saver');
     if (window[SLOT]) return;
     const MAX_KEYS = 3000, TTL = 15 * 60 * 1000, MAX_JSON = 8 * 1024 * 1024;
+    const reelCache = new Map();
     const cache = new Map(), scanned = new WeakSet(), overlays = new Map();
     let debug = false, enabled = true, restoreTimer, reelImage;
     const log = (...args) => { if (debug) console.debug('[NORVAK Image Saver]', ...args); };
@@ -62,6 +63,33 @@
         cache.set(k, entry);
         return entry.best;
     }
+    function reelCode(link) {
+        return link?.getAttribute('href')?.match(/\/reel\/([A-Za-z0-9_-]+)(?:\/|$|\?)/)?.[1] || null;
+    }
+    function rememberReel(o, items) {
+        const code = o.shortcode ?? o.code;
+        if (typeof code !== 'string' || !/^[A-Za-z0-9_-]{5,32}$/.test(code)) return;
+        if (!(o.media_type === 2 || o.__typename === 'GraphVideo' || o.is_video === true || o.product_type === 'clips')) return;
+        const valid = items.filter(c => c && c.width > 0 && c.height > 0);
+        if (!valid.length) return;
+        const old = reelCache.get(code), now = Date.now();
+        const all = [...valid, ...(old && now - old.time < TTL ? old.items : [])];
+        const unique = [...new Map(all.map(c => [c.url, c])).values()]
+            .sort((a,b) => b.width*b.height - a.width*a.height).slice(0, 12);
+        reelCache.delete(code);
+        reelCache.set(code, {time: now, items: unique});
+        while (reelCache.size > MAX_KEYS) reelCache.delete(reelCache.keys().next().value);
+    }
+    function reelCandidates(link) {
+        const code = reelCode(link), entry = reelCache.get(code);
+        if (!entry || Date.now() - entry.time >= TTL) {
+            if (entry) reelCache.delete(code);
+            log('Reel identity cache miss');
+            return [];
+        }
+        log('Reel identity candidates', entry.items.map(c => [c.width,c.height]));
+        return entry.items;
+    }
     function scanJson(root) {
         const stack = [[root, 0]];
         let count = 0;
@@ -77,6 +105,7 @@
             }
             if (typeof o.display_url === 'string') items.push(candidate(o.display_url, o.dimensions?.width, o.dimensions?.height));
             remember(items);
+            rememberReel(o, items);
             for (const v of Object.values(o)) if (v && typeof v === 'object') stack.push([v, depth + 1]);
         }
     }
@@ -163,7 +192,7 @@
             const rect = el.getBoundingClientRect();
             if (rect.width <= 0 || rect.height <= 0 ||
                 x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom) continue;
-            const best = lookup(raw);
+            const best = rank([lookup(raw), ...reelCandidates(link)]);
             const img = document.createElement('img');
             img.alt = '';
             img.draggable = false;
@@ -212,7 +241,9 @@
         const index = elements.findIndex(el => el.tagName === 'IMG' && cdn(el.currentSrc || el.src));
         if (index < 0) return;
         if (elements.some(el => el.closest('a[href*="/reel/"]'))) log('Reel fallback: no eligible CSS cover; using IMG');
-        const img = elements[index], best = choose(img);
+        const img = elements[index];
+        const link = img.closest('a[href*="/reel/"]');
+        const best = rank([choose(img), ...(link ? reelCandidates(link) : [])]);
         if (!best) return;
         log('Selected resolution', best.width, best.height, 'cache keys:', cache.size);
         if ((img.currentSrc || img.src) !== best.url) {
@@ -230,8 +261,8 @@
     const controls = Object.freeze({
         debug(value = true) { debug = Boolean(value); return debug; },
         enable(value = true) { enabled = Boolean(value); if (!enabled) restore(); return enabled; },
-        clear() { cache.clear(); },
-        stats() { for (const [k,v] of cache) if (Date.now() - v.time >= TTL) cache.delete(k); return {enabled, debug, cacheKeys:cache.size, maxKeys:MAX_KEYS}; }
+        clear() { cache.clear(); reelCache.clear(); },
+        stats() { for (const [k,v] of cache) if (Date.now() - v.time >= TTL) cache.delete(k); return {enabled, debug, cacheKeys:cache.size, reelCacheKeys:reelCache.size, maxKeys:MAX_KEYS}; }
     });
     Object.defineProperty(window, SLOT, {value:controls});
     Object.defineProperty(window, 'NorvakImageSaver', {value:controls, configurable:true});
